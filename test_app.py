@@ -199,6 +199,10 @@ class SlotsEndpointTests(unittest.TestCase):
         self.client = app_module.app.test_client()
         app_module.clear_slot_cache()
         self.addCleanup(app_module.clear_slot_cache)
+        # The stability gate is tested in CardStabilityTests; don't sleep through it here.
+        window = mock.patch.object(app_module, 'CARD_STABLE_WINDOW', 0)
+        window.start()
+        self.addCleanup(window.stop)
 
     def test_no_card_reports_absence_and_clears_cache(self):
         app_module._slot_cache['x'] = [{'id': 1}]
@@ -1124,6 +1128,114 @@ class DetectTimeoutTests(unittest.TestCase):
                              ('Idemia Reader', True))
 
 
+class FakeClock:
+    """Monotonic time that only moves when sleep() is called."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+
+class CardStabilityTests(unittest.TestCase):
+    """The driver is only handed a card that has stayed put for a while.
+
+    Seen 2026-12-01: a USB-C plug that only made contact one way round. PC/SC
+    saw the card for a moment, the single presence check passed, and the
+    Idemia driver began Token::create against a reader that then flickered.
+    The driver deadlocked (notifier parked in SCardGetStatusChange holding the
+    global lock) and only a reboot cleared it. PC/SC is cheap and survives a
+    wedged driver, so it is asked several times before the driver is asked once.
+    """
+
+    def _check(self, sequence, reader='Idemia Reader'):
+        clock = FakeClock()
+        answers = iter(sequence)
+        with mock.patch.object(app_module, 'detect_reader',
+                               side_effect=lambda: next(answers)) as det:
+            stable = app_module.card_is_stable(reader, window=2.0, interval=0.5,
+                                               now=clock.now, sleep=clock.sleep)
+        return stable, det.call_count, clock.t
+
+    def test_card_seen_throughout_the_window_is_stable(self):
+        stable, calls, elapsed = self._check([('Idemia Reader', True)] * 10)
+        self.assertTrue(stable)
+        self.assertEqual(calls, 4, "expected a sample every 0.5s across 2s")
+        self.assertEqual(elapsed, 2.0)
+
+    def test_card_that_drops_out_once_is_not_stable(self):
+        stable, calls, _ = self._check([('Idemia Reader', True), (None, False),
+                                        ('Idemia Reader', True), ('Idemia Reader', True)])
+        self.assertFalse(stable)
+        self.assertEqual(calls, 2, "must stop at the first dropout, not keep sampling")
+
+    def test_card_reappearing_in_a_different_reader_is_not_stable(self):
+        stable, _, _ = self._check([('Other Reader', True)] * 4)
+        self.assertFalse(stable)
+
+    def test_a_wedged_pcsc_during_the_window_is_reported_as_such(self):
+        clock = FakeClock()
+        with mock.patch.object(app_module, 'detect_reader',
+                               side_effect=app_module.DetectTimeout('stuck')):
+            with self.assertRaises(app_module.DetectTimeout):
+                app_module.card_is_stable('R', window=2.0, interval=0.5,
+                                          now=clock.now, sleep=clock.sleep)
+
+
+class SlotsStabilityGateTests(unittest.TestCase):
+    """/api/slots refuses to start the driver on a flickering card."""
+
+    def setUp(self):
+        app_module.app.config['TESTING'] = True
+        self.client = app_module.app.test_client()
+        app_module.clear_slot_cache()
+        self.addCleanup(app_module.clear_slot_cache)
+
+    def test_unstable_card_never_reaches_the_driver(self):
+        enum = mock.Mock(return_value=[{'id': 2, 'label': 'X'}])
+        with mock.patch.object(app_module, 'detect_reader', return_value=('R', True)), \
+             mock.patch.object(app_module, 'card_is_stable', return_value=False), \
+             mock.patch.object(app_module, 'enumerate_slots', enum), \
+             mock.patch.object(app_module.pkcs11, 'lib', mock.Mock()) as lib:
+            payload = self.client.get('/api/slots').get_json()
+        self.assertEqual(payload['code'], 'card_unstable')
+        self.assertEqual(payload['slots'], [])
+        self.assertIn('cable', payload['error'].lower(),
+                      "the user has to be pointed at the physical connection")
+        enum.assert_not_called()
+        lib.assert_not_called()
+
+    def test_stable_card_is_enumerated(self):
+        enum = mock.Mock(return_value=[{'id': 2, 'label': 'X'}])
+        with mock.patch.object(app_module, 'detect_reader', return_value=('R', True)), \
+             mock.patch.object(app_module, 'card_is_stable', return_value=True) as gate, \
+             mock.patch.object(app_module, 'enumerate_slots', enum), \
+             mock.patch.object(app_module.pkcs11, 'lib', mock.Mock()):
+            payload = self.client.get('/api/slots').get_json()
+        self.assertEqual([s['id'] for s in payload['slots']], [2])
+        gate.assert_called_once_with('R')
+
+    def test_cached_slots_skip_the_gate(self):
+        """No driver call is made on a cache hit, so there is nothing to protect."""
+        app_module._slot_cache[app_module.get_pkcs11_lib_path()] = [{'id': 2}]
+        with mock.patch.object(app_module, 'detect_reader', return_value=('R', True)), \
+             mock.patch.object(app_module, 'card_is_stable') as gate:
+            payload = self.client.get('/api/slots').get_json()
+        self.assertEqual(payload['slots'], [{'id': 2}])
+        gate.assert_not_called()
+
+    def test_pcsc_wedging_during_the_gate_is_a_detect_timeout(self):
+        with mock.patch.object(app_module, 'detect_reader', return_value=('R', True)), \
+             mock.patch.object(app_module, 'card_is_stable',
+                               side_effect=app_module.DetectTimeout('stuck')):
+            payload = self.client.get('/api/slots').get_json()
+        self.assertEqual(payload['code'], 'detect_timeout')
+
+
 class BoundedCallTests(unittest.TestCase):
     """Blocking driver calls run under a deadline, and a wedge is remembered.
 
@@ -1340,6 +1452,7 @@ class WedgedDriverTests(unittest.TestCase):
 
     def test_api_reports_a_wedged_driver_and_says_what_to_do(self):
         with mock.patch.object(app_module, 'detect_reader', return_value=('R', True)), \
+             mock.patch.object(app_module, 'CARD_STABLE_WINDOW', 0), \
              mock.patch.object(app_module.pkcs11, 'lib', mock.Mock()), \
              mock.patch.object(app_module, 'enumerate_slots',
                                side_effect=app_module.DriverTimeout('stuck')):
@@ -1371,7 +1484,8 @@ class TimeoutBudgetTests(unittest.TestCase):
         return int(match.group(1)) / 1000.0
 
     def test_worst_case_response_fits_inside_the_client_abort(self):
-        budget = app_module.DETECT_TIMEOUT + app_module.SLOT_SETTLE_TIMEOUT
+        budget = (app_module.DETECT_TIMEOUT + app_module.CARD_STABLE_WINDOW
+                  + app_module.SLOT_SETTLE_TIMEOUT)
         self.assertLessEqual(
             budget, self._client_abort_seconds() - self.MARGIN,
             f"server can take up to {budget:g}s but the browser aborts at "
@@ -1381,7 +1495,8 @@ class TimeoutBudgetTests(unittest.TestCase):
         """Otherwise one wedged call blows the whole request budget on its own."""
         self.assertLessEqual(app_module.PKCS11_CALL_TIMEOUT,
                              app_module.SLOT_SETTLE_TIMEOUT)
-        worst_case = app_module.DETECT_TIMEOUT + app_module.PKCS11_CALL_TIMEOUT
+        worst_case = (app_module.DETECT_TIMEOUT + app_module.CARD_STABLE_WINDOW
+                      + app_module.PKCS11_CALL_TIMEOUT)
         self.assertLessEqual(worst_case, self._client_abort_seconds() - self.MARGIN)
 
     def test_detection_deadline_is_generous_against_a_healthy_service(self):
@@ -1402,6 +1517,10 @@ class SlotsErrorCodeTests(unittest.TestCase):
         self.client = app_module.app.test_client()
         app_module.clear_slot_cache()
         self.addCleanup(app_module.clear_slot_cache)
+        # The stability gate is tested in CardStabilityTests; don't sleep through it here.
+        window = mock.patch.object(app_module, 'CARD_STABLE_WINDOW', 0)
+        window.start()
+        self.addCleanup(window.stop)
 
     def test_pcsc_failure_is_not_reported_as_a_pkcs11_problem(self):
         with mock.patch.object(app_module, 'detect_reader',

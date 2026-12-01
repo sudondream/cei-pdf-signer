@@ -269,11 +269,25 @@ def clear_slot_cache():
 # call can spend both, one after the other, and the frontend aborts the request
 # at 30s. At 10s here the two summed to exactly that abort, so a slow poll was
 # cut off in the browser and the user saw the generic "Reader timeout" instead
-# of the specific message this endpoint had prepared. 4s is still ~1000x what a
-# healthy service needs. TimeoutBudgetTests holds the two files to this.
-DETECT_TIMEOUT = 4.0
+# of the specific message this endpoint had prepared. 3s is still ~100x what a
+# healthy service needs (it was 4s until CARD_STABLE_WINDOW took a share of the
+# same budget). TimeoutBudgetTests holds the two files to this.
+DETECT_TIMEOUT = 3.0
 
 _detect_caller = BoundedCaller('reader detection', DetectTimeout)
+
+# How long a card must stay continuously visible to PC/SC before the Idemia
+# driver is allowed to touch it, and how often it is re-checked meanwhile.
+#
+# Seen 2026-12-01: a USB-C plug that only made contact one way round. One
+# PC/SC presence check passed, the driver started Token::create, the reader
+# flickered under it, and the driver deadlocked - the notifier thread parked in
+# SCardGetStatusChange holding the global lock, the caller spinning for it.
+# Only a reboot cleared it. PC/SC is cheap and keeps answering even with the
+# driver wedged, so asking it a few more times is nearly free. That the flicker
+# caused that deadlock is the leading explanation, not a proven one.
+CARD_STABLE_WINDOW = 2.0
+CARD_STABLE_INTERVAL = 0.5
 
 
 def reset_detection_state():
@@ -301,6 +315,24 @@ def detect_reader(timeout=None):
         if card_present:
             return name, True
     return None, False
+
+
+def card_is_stable(reader_name, window=None, interval=None,
+                   now=time.monotonic, sleep=time.sleep):
+    """True if PC/SC keeps seeing a card in reader_name for the whole window.
+
+    Stops at the first sample where the card is gone or has moved to another
+    reader. DetectTimeout from a wedged PC/SC propagates to the caller.
+    """
+    window = CARD_STABLE_WINDOW if window is None else window
+    interval = CARD_STABLE_INTERVAL if interval is None else interval
+    deadline = now() + window
+    while now() < deadline:
+        sleep(interval)
+        name, present = detect_reader()
+        if not present or name != reader_name:
+            return False
+    return True
 
 
 def enumerate_slots(lib, settle_timeout=SLOT_SETTLE_TIMEOUT, poll_interval=SLOT_POLL_INTERVAL,
@@ -695,8 +727,14 @@ def api_slots():
                         'error': 'PKCS#11 support is missing from this build. '
                                  'Please reinstall the app.'})
 
+    lib_path = get_pkcs11_lib_path(request.args.get('pkcs11_path'))
+
     try:
         reader_name, card_present = detect_reader()
+        # Only gate when the next step would call the driver; a cache hit
+        # never reaches it.
+        unstable = (card_present and not _slot_cache.get(lib_path)
+                    and not card_is_stable(reader_name))
     except DetectTimeout as e:
         return jsonify({'slots': [], 'code': 'detect_timeout',
                         'error': f'The smart card service stopped responding ({e}). '
@@ -714,7 +752,12 @@ def api_slots():
         return jsonify({'slots': [], 'code': 'no_card',
                         'error': 'No smart card detected. Please insert your CEI card.'})
 
-    lib_path = get_pkcs11_lib_path(request.args.get('pkcs11_path'))
+    if unstable:
+        # Not handed to the driver: a card that flickers mid-read is the
+        # leading suspect for the deadlock that only a reboot clears.
+        return jsonify({'slots': [], 'code': 'card_unstable',
+                        'error': 'The card reader keeps disconnecting. Check the cable '
+                                 'or plug it in another way, then wait a moment.'})
 
     # Serialize enumeration: a second concurrent poll should wait and then hit
     # the cache rather than hammer the driver.
